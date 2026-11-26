@@ -27,22 +27,25 @@ use misstep::{
    OptionExt,
    ResultExt,
 };
+#[cfg(target_arch = "x86_64")] use phoenix_hook::x86;
 use phoenix_hook::{
    image::Image,
    pattern::Pattern,
-   x86,
 };
 use phoenix_sigs::{
    Found,
-   desktop,
    file::{
       BinaryFile,
       Machine,
    },
-   http::DesktopHttpTransport,
    ios,
    mobile,
    registry::GatewayRegistry,
+};
+#[cfg(target_arch = "x86_64")]
+use phoenix_sigs::{
+   desktop,
+   http::DesktopHttpTransport,
 };
 
 const USAGE: &str = "usage: sigscan <library.so | Discord.exe | PhoenixFatClient | main.jsbundle> \
@@ -121,6 +124,14 @@ fn check(image: &Image<'_>, machine: Machine, macho: bool) -> misstep::Result<()
          .map_err(Clone::clone),
    );
    match machine {
+      #[cfg(not(target_arch = "x86_64"))]
+      Machine::X86_64 => {
+         report(
+            "desktop locators",
+            Err("build sigscan on x86-64 to check a Windows or Linux desktop binary".to_owned()),
+         );
+      },
+      #[cfg(target_arch = "x86_64")]
       Machine::X86_64 => {
          let abi = x86::Abi::of(image);
          let prologues = desktop::Prologues::of(abi);
@@ -411,6 +422,7 @@ fn dump(image: &Image<'_>) -> misstep::Result<()> {
 
       println!("   {:<40} {:#010x}{note}", entry.name, entry.handler);
    }
+   #[cfg(target_arch = "x86_64")]
    if let Ok(http) = DesktopHttpTransport::locate(image) {
       let fmt_opt = |addr: Option<usize>| {
          addr.map_or_else(|| "none".to_owned(), |addr| format!("{addr:#010x}"))
@@ -438,6 +450,7 @@ impl Tools<'_> {
       format!("{addr:#x} (rva {:#x})", addr - self.base)
    }
 
+   #[cfg(target_arch = "x86_64")]
    fn strings(&self, text: &str) -> misstep::Result<()> {
       let found = self.image.find_bytes(text.as_bytes());
       if found.is_empty() {
@@ -474,6 +487,7 @@ impl Tools<'_> {
       Ok(())
    }
 
+   #[cfg(target_arch = "x86_64")]
    fn refs(&self, target: usize) {
       let code = x86::code_refs(self.image, target..target + 1);
       let pointers = self.image.pointers_to(target);
@@ -491,6 +505,7 @@ impl Tools<'_> {
       }
    }
 
+   #[cfg(target_arch = "x86_64")]
    fn print_site(&self, site: &x86::CodeRef) {
       println!(
          "   {}  {}   in fn {} +{:#x}",
@@ -501,6 +516,7 @@ impl Tools<'_> {
       );
    }
 
+   #[cfg(target_arch = "x86_64")]
    fn dis(&self, addr: usize, count: usize) {
       let mapped = self
          .image
@@ -530,5 +546,123 @@ impl Tools<'_> {
          }
          println!("   {}  {}", self.at(line.addr), line.text);
       }
+   }
+
+   /// arm64 Mach-O: disassembles `count` instructions from `addr` with bad64.
+   #[cfg(target_arch = "aarch64")]
+   fn dis(&self, addr: usize, count: usize) {
+      let Some(code) = self.image.read(addr, (4 * count).min(1 << 16)) else {
+         println!("{} is not mapped", self.at(addr));
+         return;
+      };
+      for (at, word) in (addr..).step_by(4).zip(code.chunks_exact(4)).take(count) {
+         let raw = u32::from_le_bytes([word[0], word[1], word[2], word[3]]);
+         let text = bad64::decode(raw, at as u64)
+            .map_or_else(|_| format!(".word {raw:#010x}"), |ins| ins.to_string());
+         println!("   {}  {text}", self.at(at));
+      }
+   }
+
+   /// arm64 Mach-O: instructions that form `target` (an `ADR`, an `ADRP`+`ADD`
+   /// or `LDR`, or a direct branch) and the pointers that hold it.
+   #[cfg(target_arch = "aarch64")]
+   fn refs(&self, target: usize) {
+      let code = self.arm64_refs(target);
+      let pointers = self.image.pointers_to(target);
+      println!(
+         "{}: {} code refs, {} pointers",
+         self.at(target),
+         code.len(),
+         pointers.len()
+      );
+      for at in code.iter().take(64) {
+         let word = self
+            .image
+            .read(*at, 4)
+            .map_or(0, |b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
+         let text = bad64::decode(word, *at as u64)
+            .map_or_else(|_| format!("{word:#010x}"), |ins| ins.to_string());
+         println!("   {}  {text}", self.at(*at));
+      }
+      for pointer in pointers.into_iter().take(64) {
+         println!("   pointer at {}", self.at(pointer));
+      }
+   }
+
+   /// arm64 Mach-O: where `text` sits and the code that forms each occurrence's
+   /// address.
+   #[cfg(target_arch = "aarch64")]
+   fn strings(&self, text: &str) -> misstep::Result<()> {
+      let found = self.image.find_bytes(text.as_bytes());
+      if found.is_empty() {
+         return Err(misstep::Report::msg(format!("{text:?} is not in the file")));
+      }
+      for at in found.into_iter().take(16) {
+         let refs = self.arm64_refs(at);
+         println!("{text:?} at {} ({} code refs)", self.at(at), refs.len());
+         for site in refs.into_iter().take(16) {
+            println!("   {}", self.at(site));
+         }
+      }
+      Ok(())
+   }
+
+   /// Addresses of instructions that form `target`: a direct `BL`/`B`, an
+   /// `ADR`, or an `ADRP` whose page matches with an `ADD`/`LDR` within four
+   /// instructions supplying the low 12 bits.
+   #[cfg(target_arch = "aarch64")]
+   fn arm64_refs(&self, target: usize) -> Vec<usize> {
+      use phoenix_hook::arm64;
+
+      let mut refs = Vec::new();
+      let page = target & !0xFFF;
+      let lo = target & 0xFFF;
+      for segment in self
+         .image
+         .segments
+         .iter()
+         .filter(|segment| segment.executable)
+      {
+         let bytes = &segment.bytes;
+         for (i, word) in bytes.chunks_exact(4).enumerate() {
+            let at = segment.addr + i * 4;
+            let w = u32::from_le_bytes([word[0], word[1], word[2], word[3]]);
+            if arm64::branch_target(w, at) == Some(target) {
+               refs.push(at);
+               continue;
+            }
+            // ADR xN, target: op=0, immlo:immhi, bits 0x10000000.
+            if (w & 0x9F00_0000) == 0x1000_0000 {
+               let imm = (((w >> 5) & 0x7_FFFF) << 2 | (w >> 29) & 3).cast_signed() << 11 >> 11;
+               if at.wrapping_add_signed(imm as isize) == target {
+                  refs.push(at);
+                  continue;
+               }
+            }
+            if arm64::adrp_page(w, at) != Some(page) {
+               continue;
+            }
+            let rd = w & 0x1F;
+            for k in 1..=4 {
+               let Some(next) = bytes.get((i + k) * 4..(i + k) * 4 + 4) else {
+                  break;
+               };
+               let n = u32::from_le_bytes([next[0], next[1], next[2], next[3]]);
+               // add xRd, xRd, #lo  or  ldr xRt, [xRd, #lo]
+               let add = (n & 0xFFC0_0000) == 0x9100_0000
+                  && (n & 0x1F) == rd
+                  && ((n >> 5) & 0x1F) == rd
+                  && ((n >> 10) & 0xFFF) as usize == lo;
+               let ldr = (n & 0xFFC0_0000) == 0xF940_0000
+                  && ((n >> 5) & 0x1F) == rd
+                  && ((n >> 10) & 0xFFF) as usize * 8 == lo;
+               if add || ldr {
+                  refs.push(at);
+                  break;
+               }
+            }
+         }
+      }
+      refs
    }
 }

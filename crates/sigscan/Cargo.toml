@@ -10,5 +10,10 @@ misstep      = { workspace = true }
 phoenix-hook = { workspace = true }
 phoenix-sigs = { features = [ "file" ], workspace = true }
 
+# Disassembler for the `dis` command on arm64 Mach-O (macOS Discord Phoenix).
+# A dev-tool dependency, never linked into the injected loader.
+[target.'cfg(target_arch = "aarch64")'.dependencies]
+bad64 = "0.9"
+
 [lints]
 workspace = true
