@@ -41,11 +41,14 @@ pub struct StaffField {
 #[cfg(not(any(
    target_os = "windows",
    target_os = "ios",
-   all(target_os = "linux", target_arch = "x86_64")
+   all(target_os = "linux", target_arch = "x86_64"),
+   all(target_os = "macos", target_arch = "aarch64")
 )))]
 pub const LIBRARIES: &[&str] = &["liblibdiscord_wasm_host.so", "libstand_in.so"];
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub const LIBRARIES: &[&str] = &["discord-phoenix", "libstand_in.so"];
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub const LIBRARIES: &[&str] = &["Discord", "libstand_in.dylib"];
 #[cfg(target_os = "ios")]
 pub const LIBRARIES: &[&str] = &["PhoenixFatClient"];
 #[cfg(target_os = "windows")]

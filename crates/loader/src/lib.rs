@@ -176,7 +176,16 @@ fn home() -> PathBuf {
       );
       data.join("sunbird")
    }
-   #[cfg(all(unix, not(any(target_os = "ios", target_os = "linux"))))]
+   #[cfg(target_os = "macos")]
+   {
+      // Under Discord Phoenix's Application Support tree, a writable home for
+      // plugin files; the installer uses the same base.
+      let base = env::var_os("HOME")
+         .map_or_else(env::temp_dir, PathBuf::from)
+         .join("Library/Application Support");
+      base.join("discord-phoenix").join("sunbird")
+   }
+   #[cfg(all(unix, not(any(target_os = "ios", target_os = "linux", target_os = "macos"))))]
    {
       // /proc/self/cmdline starts with the package name, plus `:process` for
       // secondary processes.
@@ -492,12 +501,12 @@ fn logging() {
 /// this library's own path because `/mnt/expand` is not listable), then
 /// secondary-user `/data/user/<uid>/<pkg>/files`, falling back to
 /// `/data/data/<pkg>/files`.
-#[cfg(all(unix, not(any(target_os = "ios", target_os = "linux"))))]
+#[cfg(all(unix, not(any(target_os = "ios", target_os = "linux", target_os = "macos"))))]
 fn android_files_dir(package: &str, user: u32, lib_path: Option<&str>) -> PathBuf {
    android_files_dir_with(package, user, lib_path, std::path::Path::is_dir)
 }
 
-#[cfg(any(test, all(unix, not(any(target_os = "ios", target_os = "linux")))))]
+#[cfg(any(test, all(unix, not(any(target_os = "ios", target_os = "linux", target_os = "macos")))))]
 fn android_files_dir_with(
    package: &str,
    user: u32,
