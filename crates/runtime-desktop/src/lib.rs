@@ -417,6 +417,7 @@ mod minimal {
          Request,
          Response,
       },
+      remote,
       store::{
          Rows,
          StoreError,
@@ -528,6 +529,11 @@ mod minimal {
       fn started(&self, _first_run: bool, _plugins: &[String]) {
          if let Some(state) = phoenix_runtime::state() {
             let _ = std::fs::create_dir_all(state.plugins_dir());
+            // The debug shell on 127.0.0.1:4242 for `/eval` and plugin
+            // hot-reload; only this start's token gets in.
+            remote::set_flag(true);
+            remote::require_token(&state.plugins_dir().with_file_name("debug-shell-token"));
+            remote::ensure_started();
          }
          phoenix_runtime::update::check();
       }
