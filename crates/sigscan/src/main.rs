@@ -353,6 +353,11 @@ fn check(image: &Image<'_>, machine: Machine, macho: bool) -> misstep::Result<()
       Machine::Aarch64 if macho && image.file_name() == "Discord" => {
          #[cfg(target_arch = "aarch64")]
          report(
+            "access gate",
+            phoenix_sigs::desktop::access_gate(image).map(|check| format!("{check:#x}")),
+         );
+         #[cfg(target_arch = "aarch64")]
+         report(
             "settings label",
             phoenix_sigs::desktop::settings_label_parts(image)
                .map(|label| format!("name {:#x}, id {:#x}", label.name, label.id)),

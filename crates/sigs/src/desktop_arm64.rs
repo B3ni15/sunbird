@@ -64,6 +64,53 @@ fn loads_of(image: &Image<'_>, targets: &HashSet<usize>) -> HashMap<usize, Vec<u
    loads
 }
 
+/// The access-gate check the runtime forces to pass.
+///
+/// The startup notice dispatcher calls this small function before it renders
+/// the "This app isn't available for your account" gate; the gate shows only
+/// while it returns false, so making it return true keeps the gate away.
+///
+/// Found from the unique `DESKTOP_ACCESS_GATE_TITLE` string: the code that
+/// loads it is the gate's render function, whose one pointer load sits in the
+/// dispatcher, two instructions after the `bl` to the check.
+pub fn access_gate(image: &Image<'_>) -> Found<usize> {
+   let title = one(
+      "access gate title",
+      &image.find_bytes(b"DESKTOP_ACCESS_GATE_TITLE"),
+   )?;
+   let title_load = one("access gate title load", &targets_loads(image, title))?;
+   let render = image
+      .function_containing(title_load)
+      .ok_or("access gate render has no function start")?;
+   // The dispatcher loads the render function's address to pass it on.
+   let site = one("access gate dispatch", &targets_loads(image, render))?;
+   // `bl check; tbnz w0, #0, skip; adrp xN, render` — the check is two
+   // instructions before the render pointer load, guarded by the tbnz.
+   let tbnz = image
+      .read(site - 4, 4)
+      .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+      .ok_or("access gate dispatch is unmapped")?;
+   if tbnz & 0x7F00_001F != 0x3700_0000 || (tbnz >> 19) & 0x1F != 0 {
+      return Err(format!("access gate dispatch at {site:#x}: no tbnz w0, #0"));
+   }
+   let bl = image
+      .read(site - 8, 4)
+      .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+      .ok_or("access gate dispatch is unmapped")?;
+   let check = arm64::branch_target(bl, site - 8)
+      .ok_or_else(|| format!("access gate dispatch at {site:#x}: no bl to the check"))?;
+   if !image.is_code(check) {
+      return Err(format!("access gate check {check:#x} is not code"));
+   }
+   Ok(check)
+}
+
+/// The `adrp` sites that form `target`, as a plain list.
+fn targets_loads(image: &Image<'_>, target: usize) -> Vec<usize> {
+   let set = std::iter::once(target).collect();
+   loads_of(image, &set).remove(&target).unwrap_or_default()
+}
+
 /// Page 24's sidebar name `Phoenix` and its id `DESKTOP_PHOENIX`, the two
 /// string literals the runtime relabels in place.
 pub struct SettingsLabel {
