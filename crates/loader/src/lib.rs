@@ -65,9 +65,11 @@ extern "C" fn init() {
       desktop();
    }
    // DYLD_INSERT_LIBRARIES puts this dylib in Discord Phoenix; the constructor
-   // hooks before Discord's own code runs.
+   // hooks before Discord's own code runs, in the main process only.
    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-   desktop();
+   if macos::claim() {
+      desktop();
+   }
    #[cfg(target_os = "ios")]
    {
       logging();
@@ -362,6 +364,26 @@ mod linux {
             env::set_var("LD_PRELOAD", OsStr::from_bytes(&kept));
          }
       }
+   }
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+mod macos {
+   use std::{
+      env,
+      ffi::OsStr,
+   };
+
+   /// The desktop client's executable, inside `Discord Phoenix.app`. The CEF
+   /// helpers have their own executables, so only the main process matches.
+   const CLIENT: &str = "Discord";
+
+   /// Whether this process is the client, so phoenix skips the GPU, renderer
+   /// and plugin helpers, which have their own executables. The client re-execs
+   /// itself once at startup, so `DYLD_INSERT_LIBRARIES` is left in place for
+   /// that second process to inherit; the first one only execs away.
+   pub fn claim() -> bool {
+      env::current_exe().is_ok_and(|exe| exe.file_name() == Some(OsStr::new(CLIENT)))
    }
 }
 
