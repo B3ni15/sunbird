@@ -297,6 +297,7 @@ impl Image<'static> {
       const MH_MAGIC_64: u32 = 0xFEED_FACF;
       const LC_SEGMENT_64: u32 = 0x19;
       const LC_UUID: u32 = 0x1B;
+      const LC_FUNCTION_STARTS: u32 = 0x26;
       const SEGMENT_COMMAND_SIZE: usize = 72;
       const SECTION_SIZE: usize = 80;
       const INSTRUCTIONS: u32 = 0x8000_0400;
@@ -334,6 +335,10 @@ impl Image<'static> {
                   .into_owned()
             };
             let mut build_id = None;
+            // `__LINKEDIT`'s slid base and file offset, to turn the
+            // `LC_FUNCTION_STARTS` file offset into a mapped address.
+            let mut linkedit: Option<(usize, usize)> = None;
+            let mut fn_starts_cmd: Option<(usize, usize)> = None;
             let mut segments = Vec::new();
             let mut push = |addr: usize, len: usize, executable: bool, writable: bool| {
                let addr = addr.wrapping_add_signed(slide);
@@ -353,6 +358,9 @@ impl Image<'static> {
                let kind = u32_at(command);
                if kind == LC_SEGMENT_64 {
                   let (vmaddr, vmsize) = (word_at(command + 24), word_at(command + 32));
+                  if name_at(command + 8) == b"__LINKEDIT" {
+                     linkedit = Some((vmaddr.wrapping_add_signed(slide), word_at(command + 40)));
+                  }
                   let initprot = u32_at(command + 60).cast_signed();
                   let readable = vmsize != 0 && initprot & libc::PROT_READ != 0;
                   if readable && initprot & libc::PROT_EXEC != 0 {
@@ -371,9 +379,20 @@ impl Image<'static> {
                   // SAFETY: LC_UUID carries a 16-byte UUID at offset 8.
                   let uuid = unsafe { slice::from_raw_parts((command + 8) as *const u8, 16) };
                   build_id = BuildId::from_bytes(uuid);
+               } else if kind == LC_FUNCTION_STARTS {
+                  fn_starts_cmd = Some((u32_at(command + 8) as usize, u32_at(command + 12) as usize));
                }
                command += u32_at(command + 4) as usize;
             }
+            // The function starts are LEB128 deltas off the __TEXT base (the
+            // header), their payload in __LINKEDIT at a file offset.
+            let fn_starts = fn_starts_cmd.zip(linkedit).map(|((off, size), (le_addr, le_off))| {
+               let payload_at = le_addr + (off - le_off);
+               // SAFETY: __LINKEDIT is mapped for the image's lifetime, and the
+               // command places this payload inside it.
+               let payload = unsafe { slice::from_raw_parts(payload_at as *const u8, size) };
+               function_starts(payload, base)
+            });
             Some(Image {
                path,
                build_id,
@@ -381,7 +400,7 @@ impl Image<'static> {
                eh_frame_hdr: None,
                arm_exidx: None,
                pdata: None,
-               fn_starts: None,
+               fn_starts,
                pointer_width: size_of::<usize>(),
             })
          })
