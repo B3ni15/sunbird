@@ -83,6 +83,39 @@ pub(crate) fn alloc_exec(at: usize, len: usize) -> Option<usize> {
    (page != libc::MAP_FAILED).then_some(page as usize)
 }
 
+/// `ldr x16, #8; br x16` followed by its 8-byte target. x16 (IP0) is a
+/// call-clobbered scratch register, free to overwrite at a function entry.
+#[cfg(all(target_vendor = "apple", target_arch = "aarch64"))]
+pub(crate) const ABSOLUTE_JUMP_LEN: usize = 16;
+
+#[cfg(all(target_vendor = "apple", target_arch = "aarch64"))]
+pub(crate) fn absolute_jump(to: usize) -> [u8; ABSOLUTE_JUMP_LEN] {
+   let mut jump = [0; ABSOLUTE_JUMP_LEN];
+   jump[0..4].copy_from_slice(&0x5800_0050u32.to_le_bytes()); // ldr x16, #8
+   jump[4..8].copy_from_slice(&0xD61F_0200u32.to_le_bytes()); // br  x16
+   jump[8..].copy_from_slice(&to.to_le_bytes());
+   jump
+}
+
+/// `len` fresh read-write-execute bytes for a trampoline. Needs the
+/// `com.apple.security.cs.allow-unsigned-executable-memory` entitlement the
+/// installer re-signs Discord with.
+#[cfg(all(target_vendor = "apple", target_arch = "aarch64"))]
+pub(crate) fn alloc_exec(_at: usize, len: usize) -> Option<usize> {
+   // SAFETY: asks for a fresh anonymous mapping that replaces nothing.
+   let page = unsafe {
+      libc::mmap(
+         std::ptr::null_mut(),
+         len,
+         libc::PROT_READ | libc::PROT_WRITE | libc::PROT_EXEC,
+         libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+         -1,
+         0,
+      )
+   };
+   (page != libc::MAP_FAILED).then_some(page as usize)
+}
+
 const NT_GNU_BUILD_ID: u32 = 3;
 #[cfg(all(unix, not(target_vendor = "apple")))]
 const PF_X: u32 = 1;
@@ -99,6 +132,17 @@ unsafe extern "C" {
    fn _dyld_get_image_header(index: u32) -> *const c_void;
    fn _dyld_get_image_name(index: u32) -> *const std::ffi::c_char;
    fn _dyld_get_image_slide(header: *const c_void) -> isize;
+}
+
+#[cfg(all(target_vendor = "apple", target_arch = "aarch64"))]
+unsafe extern "C" {
+   /// Mach vm protection. `VM_PROT_COPY` in `new` breaks a signed page's tie
+   /// to its file by making a private copy, so writing it never faults the
+   /// code signature.
+   fn mach_vm_protect(task: u32, address: u64, size: u64, set_maximum: i32, new: c_int) -> c_int;
+   /// Flushes the instruction cache for freshly written code. arm64 needs it;
+   /// x86 does not.
+   fn sys_icache_invalidate(start: *mut c_void, len: usize);
 }
 
 /// The `NT_GNU_BUILD_ID` note of an ELF module, 1 to 32 bytes.
@@ -853,7 +897,10 @@ pub unsafe fn swap_words(writes: &[(usize, usize)]) -> Result<Vec<usize>, crate:
    Ok(previous)
 }
 
-#[cfg(any(unix, windows))]
+#[cfg(all(
+   any(unix, windows),
+   not(all(target_vendor = "apple", target_arch = "aarch64"))
+))]
 impl Image<'static> {
    /// Overwrites `bytes.len()` bytes at `addr` in this module, through
    /// [`Self::swap_words`] on the aligned words they cover.
@@ -929,6 +976,106 @@ impl Image<'static> {
          alloc_exec(0, code.len()).ok_or_else(|| refuse("no memory for the trampoline"))?;
       // SAFETY: `trampoline` holds `code.len()` writable bytes.
       unsafe { std::ptr::copy_nonoverlapping(code.as_ptr(), trampoline as *mut u8, code.len()) };
+      // SAFETY: forwarded from the caller.
+      unsafe { self.write_code(addr, &absolute_jump(detour)) }?;
+      Ok(trampoline)
+   }
+}
+
+#[cfg(all(target_vendor = "apple", target_arch = "aarch64"))]
+impl Image<'static> {
+   /// Overwrites `bytes.len()` bytes of code at `addr`.
+   ///
+   /// Discord Phoenix is a signed, hardened binary, so `__TEXT` pages fault
+   /// the code signature if written through plain `mprotect`. `VM_PROT_COPY`
+   /// makes the span a private copy first, breaking its tie to the signed
+   /// file, then the pages go back to read-execute and the instruction cache
+   /// is flushed.
+   ///
+   /// # Safety
+   ///
+   /// No thread runs or reads the bytes while they are written.
+   pub unsafe fn write_code(&self, addr: usize, bytes: &[u8]) -> Result<(), crate::Error> {
+      const VM_PROT_COPY: c_int = 0x10;
+      const PROT_RWC: c_int = libc::PROT_READ | libc::PROT_WRITE | VM_PROT_COPY;
+      const PROT_RX: c_int = libc::PROT_READ | libc::PROT_EXEC;
+
+      if bytes.is_empty() {
+         return Ok(());
+      }
+      self
+         .read(addr, bytes.len())
+         .ok_or(crate::Error::Unmapped { addr })?;
+      // SAFETY: sysconf has no preconditions.
+      let page_size =
+         usize::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).unwrap_or(16384);
+      let start = addr & !(page_size - 1);
+      let len = (addr + bytes.len() - start).next_multiple_of(page_size);
+      let _guard = PROTECT
+         .lock()
+         .unwrap_or_else(std::sync::PoisonError::into_inner);
+      // SAFETY: `mach_task_self_` is this process's task port.
+      let task = unsafe { mach_task_self_ };
+      // SAFETY: the span lies in this image's mapped code.
+      if unsafe { mach_vm_protect(task, start as u64, len as u64, 0, PROT_RWC) } != 0 {
+         return Err(crate::Error::Protect {
+            addr:   start,
+            source: std::io::Error::last_os_error(),
+         });
+      }
+      // SAFETY: the pages are now a private, writable copy covering `bytes`.
+      unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), addr as *mut u8, bytes.len()) };
+      // SAFETY: restoring read-execute on the same span.
+      unsafe { mach_vm_protect(task, start as u64, len as u64, 0, PROT_RX) };
+      // SAFETY: flushing the icache for the bytes just written.
+      unsafe { sys_icache_invalidate(addr as *mut c_void, bytes.len()) };
+      Ok(())
+   }
+
+   /// The arm64 counterpart of the x86 [`Self::hook_entry`]: an absolute jump
+   /// over the prologue into `detour`, and a trampoline that runs the
+   /// displaced instructions and jumps back.
+   ///
+   /// `prologue` must match at `addr`, cover whole instructions that do not
+   /// read the PC, and span at least the jump's 16 bytes.
+   ///
+   /// # Safety
+   ///
+   /// `detour` has the function's exact ABI, and no thread runs the
+   /// function's first bytes while they are written.
+   pub unsafe fn hook_entry(
+      &self,
+      addr: usize,
+      prologue: Pattern,
+      prologue_len: usize,
+      detour: usize,
+   ) -> Result<usize, crate::Error> {
+      let refuse = |message: &str| {
+         crate::Error::Attach {
+            backend: "inline",
+            target:  addr,
+            message: message.to_owned(),
+         }
+      };
+      let displaced = self
+         .read(addr, prologue_len)
+         .ok_or(crate::Error::Unmapped { addr })?;
+      if prologue_len < ABSOLUTE_JUMP_LEN || prologue.find_in(displaced).first() != Some(&0) {
+         return Err(refuse("the prologue does not match"));
+      }
+      if !crate::arm64::relocatable(displaced, addr) {
+         return Err(refuse(
+            "the prologue does not end on an instruction, or reads the PC",
+         ));
+      }
+      let mut code = displaced.to_vec();
+      code.extend(absolute_jump(addr + prologue_len));
+      let trampoline =
+         alloc_exec(0, code.len()).ok_or_else(|| refuse("no memory for the trampoline"))?;
+      // SAFETY: `trampoline` holds `code.len()` writable-executable bytes.
+      unsafe { std::ptr::copy_nonoverlapping(code.as_ptr(), trampoline as *mut u8, code.len()) };
+      // SAFETY: the trampoline is fresh code that must reach the icache.
+      unsafe { sys_icache_invalidate(trampoline as *mut c_void, code.len()) };
       // SAFETY: forwarded from the caller.
       unsafe { self.write_code(addr, &absolute_jump(detour)) }?;
       Ok(trampoline)
@@ -1285,5 +1432,45 @@ mod tests {
       assert_eq!(image.function_bounds(0x2010), Some((0x2000, 0x2080)));
       assert_eq!(image.function_bounds(0x2080), None);
       assert_eq!(image.function_containing(0x2080), Some(0x2000));
+   }
+
+   // Proves VM_PROT_COPY lets us rewrite signed `__TEXT` and run it. The test
+   // binary is ad-hoc signed at link time like Discord Phoenix, so a plain
+   // `mprotect` write here would be killed by the kernel on fault-in. Writing
+   // `mov w0, #2; ret` over a function that returns 1 and then calling it
+   // through a pointer only passes if the copied page executes.
+   #[cfg(all(target_vendor = "apple", target_arch = "aarch64"))]
+   #[test]
+   fn rewrites_signed_text_through_copy_on_write() {
+      #[inline(never)]
+      extern "C" fn answer() -> u32 {
+         std::hint::black_box(1)
+      }
+
+      let target = answer as *const () as usize;
+      // SAFETY: dyld keeps this process's images mapped.
+      let images = unsafe { Image::loaded() };
+      let image = images
+         .iter()
+         .find(|image| {
+            image.segments.iter().any(|segment| {
+               segment.executable
+                  && (segment.addr..segment.addr + segment.bytes.len()).contains(&target)
+            })
+         })
+         .expect("the test binary's own image");
+
+      let original = image.read(target, 8).expect("function entry").to_vec();
+      // movz w0, #2 ; ret
+      const RET_2: [u8; 8] = [0x40, 0x00, 0x80, 0x52, 0xC0, 0x03, 0x5F, 0xD6];
+      // SAFETY: a single-threaded test; nothing else runs `answer` now.
+      unsafe { image.write_code(target, &RET_2) }.expect("patch signed text");
+
+      let func: extern "C" fn() -> u32 = answer;
+      assert_eq!(std::hint::black_box(func)(), 2, "patched code did not run");
+
+      // SAFETY: put the original instructions back.
+      unsafe { image.write_code(target, &original) }.expect("restore");
+      assert_eq!(std::hint::black_box(func)(), 1, "restore did not run");
    }
 }
