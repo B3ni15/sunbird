@@ -347,6 +347,22 @@ fn check(image: &Image<'_>, machine: Machine, macho: bool) -> misstep::Result<()
             }),
          );
       },
+      // Desktop Phoenix on macOS is an arm64 Mach-O named `Discord`; iOS
+      // Phoenix is `PhoenixFatClient`. They share the registry but nothing
+      // else, so each runs its own locator set.
+      Machine::Aarch64 if macho && image.file_name() == "Discord" => {
+         #[cfg(target_arch = "aarch64")]
+         report(
+            "settings label",
+            phoenix_sigs::desktop::settings_label_parts(image)
+               .map(|label| format!("name {:#x}, id {:#x}", label.name, label.id)),
+         );
+         #[cfg(not(target_arch = "aarch64"))]
+         report(
+            "desktop arm64 locators",
+            Err("build sigscan on arm64 to check the macOS desktop binary".to_owned()),
+         );
+      },
       Machine::Aarch64 if macho => {
          report(
             "guest bridge",

@@ -9,6 +9,9 @@
 use std::ffi::c_void;
 
 #[cfg(target_arch = "x86_64")] pub mod desktop;
+#[cfg(all(target_vendor = "apple", target_arch = "aarch64"))]
+#[path = "desktop_arm64.rs"]
+pub mod desktop;
 #[cfg(feature = "file")] pub mod file;
 #[cfg(target_arch = "x86_64")] pub mod http;
 pub mod ios;
