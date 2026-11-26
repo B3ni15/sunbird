@@ -2,7 +2,7 @@
 //! instead of a bundled TLS library. `WinHTTP` follows the system proxy,
 //! libcurl the `*_proxy` environment variables.
 
-#[cfg(target_os = "linux")] mod curl;
+#[cfg(any(target_os = "linux", target_os = "macos"))] mod curl;
 #[cfg(windows)] mod winhttp;
 
 use phoenix_runtime::fetch::{
@@ -24,7 +24,7 @@ pub fn send(request: &Request) -> Result<Response, FetchError> {
          message: format!("header {name} has a line break or NUL"),
       });
    }
-   #[cfg(target_os = "linux")]
+   #[cfg(any(target_os = "linux", target_os = "macos"))]
    return curl::send(request);
    #[cfg(windows)]
    return winhttp::send(request);

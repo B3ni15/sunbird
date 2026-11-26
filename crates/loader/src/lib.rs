@@ -64,12 +64,20 @@ extern "C" fn init() {
    if linux::claim() {
       desktop();
    }
+   // DYLD_INSERT_LIBRARIES puts this dylib in Discord Phoenix; the constructor
+   // hooks before Discord's own code runs.
+   #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+   desktop();
    #[cfg(target_os = "ios")]
    {
       logging();
       ios::start_with_phoenix();
    }
-   #[cfg(not(any(target_os = "ios", all(target_os = "linux", target_arch = "x86_64"))))]
+   #[cfg(not(any(
+      target_os = "ios",
+      all(target_os = "linux", target_arch = "x86_64"),
+      all(target_os = "macos", target_arch = "aarch64")
+   )))]
    {
       logging();
       run();
@@ -79,7 +87,7 @@ extern "C" fn init() {
 /// Hooks Discord before its own code runs, since Desktop Phoenix settles on
 /// the access gate and reads its HTTP vtables in its first frames, then starts
 /// phoenix on a thread.
-#[cfg(any(windows, all(target_os = "linux", target_arch = "x86_64")))]
+#[cfg(any(windows, all(target_os = "linux", target_arch = "x86_64"), all(target_os = "macos", target_arch = "aarch64")))]
 fn desktop() {
    logging();
    if env::var_os("SUNBIRD_GATE_ONLY").is_some() {
@@ -123,7 +131,7 @@ fn start(home: PathBuf, bundled: Vec<Plugin>) -> Result<Started, Error> {
    phoenix_runtime_mobile::start(home, bundled)
 }
 
-#[cfg(any(windows, all(target_os = "linux", target_arch = "x86_64")))]
+#[cfg(any(windows, all(target_os = "linux", target_arch = "x86_64"), all(target_os = "macos", target_arch = "aarch64")))]
 fn start(home: PathBuf, bundled: Vec<Plugin>) -> Result<Started, Error> {
    phoenix_runtime_desktop::start(home, bundled)
 }
@@ -132,7 +140,8 @@ fn start(home: PathBuf, bundled: Vec<Plugin>) -> Result<Started, Error> {
    target_os = "android",
    target_os = "ios",
    windows,
-   all(target_os = "linux", target_arch = "x86_64")
+   all(target_os = "linux", target_arch = "x86_64"),
+   all(target_os = "macos", target_arch = "aarch64")
 )))]
 fn start(_home: PathBuf, _bundled: Vec<Plugin>) -> Result<Started, Error> {
    Err(Error::NoTarget)

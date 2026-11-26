@@ -1,22 +1,39 @@
 //! phoenix on Desktop Phoenix: the access gate, the HTTP transport hooks, the
 //! Sunbird pages in User Settings, message accessories and the tray.
 
-#![cfg(any(windows, all(target_os = "linux", target_arch = "x86_64")))]
+#![cfg(any(
+   windows,
+   all(target_os = "linux", target_arch = "x86_64"),
+   all(target_os = "macos", target_arch = "aarch64")
+))]
 
-mod accessories;
-mod badges;
-mod context_menu;
-mod discord;
-mod emoji;
 mod fetch;
-mod gpui;
-mod js;
-mod message;
-mod modal;
-mod os;
-mod settings;
-mod staff;
 
+// Everything but fetch and the plugin runtime is still x86-only. The macOS
+// arm64 build ships the access gate and the plugin runtime now; its UI, HTTP
+// hooks and settings follow. `x86_desktop!` marks each item that body owns.
+macro_rules! x86_desktop {
+   ($($item:item)*) => {
+      $(#[cfg(not(all(target_os = "macos", target_arch = "aarch64")))] $item)*
+   };
+}
+
+x86_desktop! {
+   mod accessories;
+   mod badges;
+   mod context_menu;
+   mod discord;
+   mod emoji;
+   mod gpui;
+   mod js;
+   mod message;
+   mod modal;
+   mod os;
+   mod settings;
+   mod staff;
+}
+
+x86_desktop! {
 use std::{
    ffi::c_void,
    path::{
@@ -363,3 +380,171 @@ fn dialog(body: &[u8], sheet: bool) -> remote::Reply {
    let index = modal::ask(title, content, options, Duration::from_secs(120));
    remote::ok_json(&DialogAnswer { index })
 }
+}
+
+// ---------------------------------------------------------------------------
+// macOS arm64: the access gate and the plugin runtime. UI, HTTP hooks and
+// settings are not ported yet, so plugins get gateway events, fetch and
+// storage; the platform-specific extras are stubbed.
+// ---------------------------------------------------------------------------
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+mod minimal {
+   use std::{
+      ffi::c_void,
+      path::{
+         Path,
+         PathBuf,
+      },
+      sync::{
+         Mutex,
+         PoisonError,
+      },
+   };
+
+   use phoenix_hook::image::Image;
+   use phoenix_runtime::{
+      Error,
+      Notice,
+      Platform,
+      Plugin,
+      Started,
+      discord::{
+         Authorization,
+         DiscordError,
+      },
+      fetch::{
+         FetchError,
+         Request,
+         Response,
+      },
+      store::{
+         Rows,
+         StoreError,
+      },
+   };
+   use phoenix_sigs::registry::GatewayRegistry;
+   use rquickjs::{
+      Ctx,
+      Object,
+   };
+
+   use crate::fetch;
+
+   struct Desktop;
+
+   static PREPARED: Mutex<Option<(Image<'static>, &'static GatewayRegistry)>> = Mutex::new(None);
+
+   /// Opens the gate and hooks the gateway registry before Discord's own code
+   /// runs, then [`start`] picks it up.
+   pub fn prepare() -> Result<(), Error> {
+      phoenix_runtime::set_platform(&Desktop);
+      let image = phoenix_runtime::target()?;
+      open_access_gate(&image);
+      let registry = phoenix_runtime::hook(&image)?;
+      *PREPARED.lock().unwrap_or_else(PoisonError::into_inner) = Some((image, registry));
+      Ok(())
+   }
+
+   pub fn open_gate_only() -> Result<(), Error> {
+      phoenix_runtime::set_platform(&Desktop);
+      open_access_gate(&phoenix_runtime::target()?);
+      Ok(())
+   }
+
+   pub fn start(home: PathBuf, bundled: Vec<Plugin>) -> Result<Started, Error> {
+      let prepared = PREPARED
+         .lock()
+         .unwrap_or_else(PoisonError::into_inner)
+         .take();
+      if let Some((image, registry)) = prepared {
+         return phoenix_runtime::start_hooked(&Desktop, image, registry, home, bundled);
+      }
+      let image = phoenix_runtime::target()?;
+      let registry = phoenix_runtime::hook(&image)?;
+      phoenix_runtime::start_hooked(&Desktop, image, registry, home, bundled)
+   }
+
+   /// The gate renders only while its check returns false, so overwrite the
+   /// check with `mov w0, #1; ret`.
+   fn open_access_gate(image: &Image<'static>) {
+      const ALLOWED: [u8; 8] = [0x20, 0x00, 0x80, 0x52, 0xC0, 0x03, 0x5F, 0xD6];
+      let check = match phoenix_sigs::desktop::access_gate(image) {
+         Ok(check) => check,
+         Err(err) => {
+            log::warn!("access gate: {err}, leaving it");
+            return;
+         },
+      };
+      // SAFETY: Discord's own code, written before it runs.
+      match unsafe { image.write_code(check, &ALLOWED) } {
+         Ok(()) => log::info!("access gate: open"),
+         Err(err) => log::error!("access gate: {err}"),
+      }
+   }
+
+   impl Platform for Desktop {
+      fn send(&self, request: &Request) -> Result<Response, FetchError> {
+         fetch::send(request)
+      }
+
+      fn query(&self, database: &Path, sql: &str, args: &[String]) -> Result<Rows, StoreError> {
+         phoenix_runtime::store::sqlite(database, sql, args)
+      }
+
+      fn discord(
+         &self,
+         _method: &str,
+         _path: &str,
+         _headers: Vec<(String, String)>,
+         _body: Vec<u8>,
+      ) -> Result<Response, DiscordError> {
+         Err(DiscordError::Unsupported)
+      }
+
+      fn authorize(&self, _request: &Authorization) -> Result<String, DiscordError> {
+         Err(DiscordError::Unsupported)
+      }
+
+      fn init(&self, _ctx: &Ctx<'_>) -> rquickjs::Result<()> {
+         Ok(())
+      }
+
+      fn api<'js>(
+         &self,
+         _ctx: &Ctx<'js>,
+         _plugin: &str,
+         _api: &Object<'js>,
+         _messages: &Object<'js>,
+      ) -> rquickjs::Result<()> {
+         Ok(())
+      }
+
+      fn unload(&self, _ctx: &Ctx<'_>, _plugin: &str) {}
+
+      fn staff(&self, _image: &'static Image<'static>) {}
+
+      fn gateway(&self, _store: *mut c_void) {}
+
+      fn started(&self, _first_run: bool, _plugins: &[String]) {
+         if let Some(state) = phoenix_runtime::state() {
+            let _ = std::fs::create_dir_all(state.plugins_dir());
+         }
+         phoenix_runtime::update::check();
+      }
+
+      fn refresh(&self) {}
+
+      fn toast(&self, message: &str) {
+         log::info!("toast: {message}");
+      }
+
+      fn notify(&self, _notice: Notice<'_>) {}
+   }
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub use minimal::{
+   open_gate_only,
+   prepare,
+   start,
+};

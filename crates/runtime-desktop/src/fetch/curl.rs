@@ -83,7 +83,7 @@ fn curl() -> Option<&'static Curl> {
       .get_or_init(|| {
          // SAFETY: each symbol is read with its type from `curl/curl.h`.
          let curl = unsafe {
-            let lib = libc::dlopen(c"libcurl.so.4".as_ptr(), libc::RTLD_NOW);
+            let lib = libc::dlopen(if cfg!(target_os = "macos") { c"libcurl.4.dylib".as_ptr() } else { c"libcurl.so.4".as_ptr() }, libc::RTLD_NOW);
             if lib.is_null() {
                log::warn!("fetch: libcurl.so.4 is not installed, HTTP is off");
                return None;

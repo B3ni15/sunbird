@@ -34,7 +34,7 @@ fn loads_of(image: &Image<'_>, targets: &HashSet<usize>) -> HashMap<usize, Vec<u
    let mut loads: HashMap<usize, Vec<usize>> = HashMap::new();
    for segment in image.segments.iter().filter(|segment| segment.executable) {
       let bytes = &segment.bytes;
-      for (i, word) in bytes.chunks_exact(4).enumerate() {
+      for (i, word) in bytes.as_chunks::<4>().0.iter().enumerate() {
          let w = u32::from_le_bytes([word[0], word[1], word[2], word[3]]);
          let Some(page) = arm64::adrp_page(w, segment.addr + i * 4) else {
             continue;
