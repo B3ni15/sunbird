@@ -564,14 +564,26 @@ impl Tools<'_> {
       }
    }
 
-   /// arm64 Mach-O: disassembles `count` instructions from `addr` with bad64.
+   /// arm64 Mach-O: disassembles `count` instructions from `addr` with bad64,
+   /// stopping at the end of the function `LC_FUNCTION_STARTS` places `addr` in.
    #[cfg(target_arch = "aarch64")]
    fn dis(&self, addr: usize, count: usize) {
       let Some(code) = self.image.read(addr, (4 * count).min(1 << 16)) else {
          println!("{} is not mapped", self.at(addr));
          return;
       };
+      let end = match self.image.function_bounds(addr) {
+         Some((start, end)) => {
+            println!("fn {} .. {:#x}, {} bytes", self.at(start), end, end - start);
+            end
+         },
+         None => usize::MAX,
+      };
       for (at, word) in (addr..).step_by(4).zip(code.chunks_exact(4)).take(count) {
+         if at >= end {
+            println!("   -- end of function --");
+            break;
+         }
          let raw = u32::from_le_bytes([word[0], word[1], word[2], word[3]]);
          let text = bad64::decode(raw, at as u64)
             .map_or_else(|_| format!(".word {raw:#010x}"), |ins| ins.to_string());

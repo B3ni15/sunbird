@@ -238,9 +238,47 @@ pub struct Image<'a> {
    /// sorted 12-byte `RUNTIME_FUNCTION` `{begin_rva, end_rva, unwind_rva}`
    /// entries.
    pub pdata:         Option<(usize, usize, usize)>,
+   /// Mach-O function starts in ascending address order, from
+   /// `LC_FUNCTION_STARTS`. Mach-O carries no `.eh_frame_hdr` or `.pdata`, so
+   /// this is where [`Self::function_bounds`] reads function ranges there.
+   pub fn_starts:     Option<Vec<usize>>,
    /// Width of a pointer in this image, 4 for 32-bit and 8 for 64-bit. A file
    /// parsed offline keeps the target's width, not the host's.
    pub pointer_width: usize,
+}
+
+/// Decodes a `LC_FUNCTION_STARTS` payload: a leading function offset from
+/// `text_base`, then unsigned LEB128 deltas to each following start, until a
+/// zero delta or the end. The result is ascending.
+#[must_use]
+pub fn function_starts(payload: &[u8], text_base: usize) -> Vec<usize> {
+   let mut starts = Vec::new();
+   let mut addr = text_base;
+   let mut at = 0;
+   while at < payload.len() {
+      let (delta, len) = uleb128(&payload[at..]);
+      at += len;
+      if delta == 0 {
+         break;
+      }
+      addr = addr.wrapping_add(delta);
+      starts.push(addr);
+   }
+   starts
+}
+
+/// One unsigned LEB128 value and the bytes it took.
+fn uleb128(bytes: &[u8]) -> (usize, usize) {
+   let mut value = 0usize;
+   let mut shift = 0;
+   for (at, &byte) in bytes.iter().enumerate() {
+      value |= usize::from(byte & 0x7F) << shift;
+      if byte & 0x80 == 0 {
+         return (value, at + 1);
+      }
+      shift += 7;
+   }
+   (value, bytes.len())
 }
 
 #[cfg(target_vendor = "apple")]
@@ -343,6 +381,7 @@ impl Image<'static> {
                eh_frame_hdr: None,
                arm_exidx: None,
                pdata: None,
+               fn_starts: None,
                pointer_width: size_of::<usize>(),
             })
          })
@@ -522,6 +561,7 @@ impl Image<'static> {
             eh_frame_hdr: None,
             arm_exidx: None,
             pdata: None,
+            fn_starts: None,
             pointer_width: size_of::<usize>(),
          };
          for header in headers {
@@ -804,6 +844,7 @@ impl Image<'static> {
          eh_frame_hdr: None,
          arm_exidx: None,
          pdata,
+         fn_starts: None,
          pointer_width,
       })
    }
@@ -1204,6 +1245,9 @@ impl Image<'_> {
    /// pointers to strings. Images without a search table fall back to it.
    #[must_use]
    pub fn is_function(&self, addr: usize) -> bool {
+      if let Some(starts) = &self.fn_starts {
+         return starts.binary_search(&addr).is_ok();
+      }
       if self.arm_exidx.is_none() && self.eh_frame_hdr.is_none() && self.pdata.is_none() {
          return self.is_code(addr);
       }
@@ -1222,6 +1266,10 @@ impl Image<'_> {
    /// `.eh_frame_hdr`.
    #[must_use]
    pub fn function_containing(&self, addr: usize) -> Option<usize> {
+      if let Some(starts) = &self.fn_starts {
+         let index = last_at_or_below(starts.len(), |index| starts.get(index).copied(), addr)?;
+         return starts.get(index).copied();
+      }
       if let Some((image_base, base, len)) = self.pdata {
          return self
             .pdata_bounds(image_base, base, len / 12, addr)
@@ -1246,6 +1294,19 @@ impl Image<'_> {
    /// `.pdata` or the FDE `.eh_frame_hdr` points at.
    #[must_use]
    pub fn function_bounds(&self, addr: usize) -> Option<(usize, usize)> {
+      if let Some(starts) = &self.fn_starts {
+         let index = last_at_or_below(starts.len(), |index| starts.get(index).copied(), addr)?;
+         let start = *starts.get(index)?;
+         // The next start caps this function; the last one runs to the end of
+         // its executable segment.
+         let end = starts.get(index + 1).copied().or_else(|| {
+            self.segments
+               .iter()
+               .find(|segment| segment.contains(start))
+               .map(|segment| segment.addr + segment.bytes.len())
+         })?;
+         return (addr < end).then_some((start, end));
+      }
       if let Some((image_base, base, len)) = self.pdata {
          return self.pdata_bounds(image_base, base, len / 12, addr);
       }
@@ -1427,11 +1488,20 @@ mod tests {
          eh_frame_hdr:  Some(0x1000),
          arm_exidx:     None,
          pdata:         None,
+         fn_starts: None,
          pointer_width: 8,
       };
       assert_eq!(image.function_bounds(0x2010), Some((0x2000, 0x2080)));
       assert_eq!(image.function_bounds(0x2080), None);
       assert_eq!(image.function_containing(0x2080), Some(0x2000));
+   }
+
+   #[test]
+   fn function_starts_accumulate_leb128_deltas() {
+      // first offset 0x110, then +0x40, then a two-byte 0x80 (128), then stop.
+      let payload = [0x90, 0x02, 0x40, 0x80, 0x01, 0x00];
+      let starts = function_starts(&payload, 0x1_0000);
+      assert_eq!(starts, vec![0x1_0110, 0x1_0150, 0x1_01D0]);
    }
 
    // Proves VM_PROT_COPY lets us rewrite signed `__TEXT` and run it. The test
